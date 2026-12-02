@@ -1,7 +1,9 @@
 import asyncio
+import collections
 import hashlib
 import hmac
 import io
+import json
 import logging
 import os
 import shutil
@@ -32,6 +34,7 @@ API = f"https://graph.facebook.com/{GRAPH}"
 
 STICKER_MAX_BYTES = 450_000
 SEEN = set()
+STATUSES = collections.deque(maxlen=100)
 TASKS = set()
 
 app = FastAPI()
@@ -40,6 +43,13 @@ app = FastAPI()
 @app.get("/")
 def root():
     return {"service": "sticker-bot", "status": "ok", "ffmpeg": bool(FFMPEG)}
+
+
+@app.get("/statuses")
+def statuses(request: Request):
+    if request.query_params.get("token") != VERIFY_TOKEN:
+        return PlainTextResponse("forbidden", status_code=403)
+    return {"statuses": list(STATUSES)}
 
 
 @app.get("/webhook")
@@ -73,6 +83,21 @@ async def receive(request: Request):
     for entry in data.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})
+            if value.get("errors"):
+                log.error("webhook errors: %s", json.dumps(value["errors"])[:1500])
+            for st in value.get("statuses", []):
+                rec = {
+                    "id": st.get("id"),
+                    "status": st.get("status"),
+                    "recipient": st.get("recipient_id"),
+                    "ts": st.get("timestamp"),
+                    "conversation": (st.get("conversation") or {}).get("id"),
+                    "errors": st.get("errors"),
+                }
+                STATUSES.append(rec)
+                log.info("status %s -> %s recipient=%s errors=%s",
+                         rec["id"], rec["status"], rec["recipient"],
+                         json.dumps(rec["errors"])[:800] if rec["errors"] else "none")
             for msg in value.get("messages", []):
                 mid = msg.get("id")
                 if mid and mid in SEEN:
