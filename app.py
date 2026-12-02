@@ -13,7 +13,7 @@ import tempfile
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import PlainTextResponse
-from PIL import Image
+from PIL import Image, ImageDraw
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("stickerbot")
@@ -44,6 +44,48 @@ app = FastAPI()
 @app.get("/")
 def root():
     return {"service": "sticker-bot", "status": "ok", "ffmpeg": bool(FFMPEG)}
+
+
+def _test_images():
+    img = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((16, 16, 496, 496), fill=(255, 80, 0, 255))
+    d.rectangle((196, 166, 316, 346), fill=(255, 255, 255, 255))
+    w = io.BytesIO()
+    img.save(w, "WEBP", quality=85, method=6)
+    rgb = Image.new("RGB", (512, 512), (30, 120, 200))
+    dr = ImageDraw.Draw(rgb)
+    dr.ellipse((16, 16, 496, 496), fill=(255, 80, 0))
+    j = io.BytesIO()
+    rgb.save(j, "JPEG", quality=85)
+    return w.getvalue(), j.getvalue()
+
+
+@app.get("/selftest")
+async def selftest(request: Request):
+    if request.query_params.get("token") != VERIFY_TOKEN:
+        return PlainTextResponse("forbidden", status_code=403)
+    to = request.query_params.get("to") or ""
+    if not to:
+        return PlainTextResponse("missing to", status_code=400)
+    res = {}
+    ok, mid = await _send(
+        {"messaging_product": "whatsapp", "to": to, "type": "text",
+         "text": {"body": "Bot test 1 of 3: plain text. If you see this, text delivery works."}},
+        "text",
+    )
+    res["text"] = {"ok": ok, "id": mid}
+    webp, jpeg = await asyncio.to_thread(_test_images)
+    res["sticker_bytes"] = len(webp)
+    try:
+        sid = await upload_media(webp, "image/webp", "sticker.webp")
+        ok, mid = await send_sticker(to, sid)
+        res["sticker"] = {"ok": ok, "id": mid}
+    except Exception as e:
+        res["sticker"] = {"error": str(e)[:300]}
+    await send_image(to, jpeg)
+    res["image_bytes"] = len(jpeg)
+    return res
 
 
 @app.get("/statuses")
