@@ -35,6 +35,7 @@ API = f"https://graph.facebook.com/{GRAPH}"
 STICKER_MAX_BYTES = 450_000
 SEEN = set()
 STATUSES = collections.deque(maxlen=100)
+PENDING = {}
 TASKS = set()
 
 app = FastAPI()
@@ -98,6 +99,13 @@ async def receive(request: Request):
                 log.info("status %s -> %s recipient=%s errors=%s",
                          rec["id"], rec["status"], rec["recipient"],
                          json.dumps(rec["errors"])[:800] if rec["errors"] else "none")
+                if rec["status"] == "failed":
+                    fb = PENDING.pop(rec["id"], None)
+                    if fb:
+                        log.warning("sticker %s failed, sending image fallback", rec["id"])
+                        task = asyncio.create_task(send_image(fb["to"], fb["image"]))
+                        TASKS.add(task)
+                        task.add_done_callback(TASKS.discard)
             for msg in value.get("messages", []):
                 mid = msg.get("id")
                 if mid and mid in SEEN:
@@ -131,7 +139,9 @@ async def handle_message(msg: dict) -> None:
         raw = await fetch_media(media_id)
         sticker = await asyncio.to_thread(make_sticker, raw)
         new_id = await upload_media(sticker, "image/webp", "sticker.webp")
-        await send_sticker(sender, new_id)
+        ok, _ = await send_sticker(sender, new_id, fallback_image=raw)
+        if not ok:
+            await send_image(sender, raw)
         return
 
     if mtype == "video":
@@ -169,9 +179,15 @@ def make_sticker(raw: bytes) -> bytes:
     canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
     canvas.paste(img, ((side - img.width) // 2, (side - img.height) // 2), img)
     canvas = canvas.resize((512, 512), Image.LANCZOS)
-    out = io.BytesIO()
-    canvas.save(out, "WEBP", quality=90, method=6)
-    return out.getvalue()
+    blob = b""
+    for q in (90, 80, 70, 55, 40, 25):
+        out = io.BytesIO()
+        canvas.save(out, "WEBP", quality=q, method=6)
+        blob = out.getvalue()
+        if len(blob) <= 90_000:  # WhatsApp static sticker limit is 100 KB
+            break
+    log.info("sticker bytes=%d", len(blob))
+    return blob
 
 
 def _run(args, timeout=240):
@@ -294,12 +310,16 @@ async def _send(payload: dict, what: str) -> bool:
         log.info("send %s -> %s", what, r.status_code)
         if r.status_code >= 300:
             log.error("send %s failed: %s", what, r.text[:500])
-            return False
-        return True
+            return False, None
+        try:
+            mid = r.json().get("messages", [{}])[0].get("id")
+        except Exception:
+            mid = None
+        return True, mid
 
 
-async def send_sticker(to: str, media_id: str) -> None:
-    await _send(
+async def send_sticker(to: str, media_id: str, fallback_image: bytes = None):
+    ok, mid = await _send(
         {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
@@ -308,6 +328,29 @@ async def send_sticker(to: str, media_id: str) -> None:
             "sticker": {"id": media_id},
         },
         "sticker",
+    )
+    if ok and mid and fallback_image:
+        PENDING[mid] = {"to": to, "image": fallback_image}
+        if len(PENDING) > 20:
+            PENDING.pop(next(iter(PENDING)))
+    return ok, mid
+
+
+async def send_image(to: str, data: bytes) -> None:
+    try:
+        media_id = await upload_media(data, "image/jpeg", "image.jpg")
+    except Exception:
+        log.exception("image upload failed")
+        return
+    await _send(
+        {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": to,
+            "type": "image",
+            "image": {"id": media_id},
+        },
+        "image",
     )
 
 
@@ -319,7 +362,7 @@ async def send_audio(to: str, media_id: str, voice: bool = True) -> None:
         "type": "audio",
     }
     if voice:
-        ok = await _send({**base, "audio": {"id": media_id, "voice": True}}, "audio (voice)")
+        ok, _ = await _send({**base, "audio": {"id": media_id, "voice": True}}, "audio (voice)")
         if ok:
             return
     await _send({**base, "audio": {"id": media_id}}, "audio")
