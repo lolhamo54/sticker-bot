@@ -1,8 +1,12 @@
+import asyncio
 import hashlib
 import hmac
 import io
 import logging
 import os
+import shutil
+import subprocess
+import tempfile
 
 import httpx
 from fastapi import FastAPI, Request, Response
@@ -12,6 +16,13 @@ from PIL import Image
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("stickerbot")
 
+try:
+    import imageio_ffmpeg
+
+    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:  # pragma: no cover - fallback when a system ffmpeg exists
+    FFMPEG = shutil.which("ffmpeg")
+
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "stickerbot-verify")
 WA_TOKEN = os.environ.get("WA_TOKEN", "")
 PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID", "")
@@ -19,12 +30,16 @@ APP_SECRET = os.environ.get("APP_SECRET", "")
 GRAPH = os.environ.get("GRAPH_VERSION", "v21.0")
 API = f"https://graph.facebook.com/{GRAPH}"
 
+STICKER_MAX_BYTES = 450_000
+SEEN = set()
+TASKS = set()
+
 app = FastAPI()
 
 
 @app.get("/")
 def root():
-    return {"service": "sticker-bot", "status": "ok"}
+    return {"service": "sticker-bot", "status": "ok", "ffmpeg": bool(FFMPEG)}
 
 
 @app.get("/webhook")
@@ -59,11 +74,24 @@ async def receive(request: Request):
         for change in entry.get("changes", []):
             value = change.get("value", {})
             for msg in value.get("messages", []):
-                try:
-                    await handle_message(msg)
-                except Exception:
-                    log.exception("handler failed")
+                mid = msg.get("id")
+                if mid and mid in SEEN:
+                    continue
+                if mid:
+                    SEEN.add(mid)
+                    if len(SEEN) > 2000:
+                        SEEN.clear()
+                task = asyncio.create_task(safe_handle(msg))
+                TASKS.add(task)
+                task.add_done_callback(TASKS.discard)
     return {"status": "ok"}
+
+
+async def safe_handle(msg: dict) -> None:
+    try:
+        await handle_message(msg)
+    except Exception:
+        log.exception("handler failed")
 
 
 async def handle_message(msg: dict) -> None:
@@ -73,23 +101,37 @@ async def handle_message(msg: dict) -> None:
     mtype = msg.get("type")
     log.info("message from %s type=%s", sender, mtype)
 
-    if mtype == "image":
-        media_id = msg["image"]["id"]
+    if mtype in ("image", "sticker"):
+        media_id = msg[mtype]["id"]
         raw = await fetch_media(media_id)
-        sticker = make_sticker(raw)
-        new_id = await upload_media(sticker, "image/webp")
+        sticker = await asyncio.to_thread(make_sticker, raw)
+        new_id = await upload_media(sticker, "image/webp", "sticker.webp")
         await send_sticker(sender, new_id)
         return
 
-    if mtype == "sticker":
-        media_id = msg["sticker"]["id"]
+    if mtype == "video":
+        if not FFMPEG:
+            await send_text(sender, "Video support is not available on this server.")
+            return
+        media_id = msg["video"]["id"]
         raw = await fetch_media(media_id)
-        sticker = make_sticker(raw)
-        new_id = await upload_media(sticker, "image/webp")
+        log.info("video received: %d bytes", len(raw))
+        sticker, audio = await asyncio.to_thread(process_video, raw)
+        if not sticker:
+            await send_text(sender, "I could not turn that video into a sticker.")
+            return
+        new_id = await upload_media(sticker, "image/webp", "sticker.webp")
         await send_sticker(sender, new_id)
+        if audio:
+            audio_id = await upload_media(audio, "audio/ogg", "voice.ogg")
+            await send_audio(sender, audio_id, voice=True)
         return
 
-    await send_text(sender, "Send me a photo or a sticker and I will send it back as a sticker.")
+    await send_text(
+        sender,
+        "Send me a photo or a video and I will send it back as a sticker. "
+        "Videos also come back with their sound as a voice note.",
+    )
 
 
 def make_sticker(raw: bytes) -> bytes:
@@ -104,9 +146,68 @@ def make_sticker(raw: bytes) -> bytes:
     return out.getvalue()
 
 
+def _run(args, timeout=240):
+    return subprocess.run(args, capture_output=True, timeout=timeout)
+
+
+def process_video(raw: bytes):
+    """Return (animated_webp_bytes or None, ogg_opus_bytes or None)."""
+    sticker = None
+    audio = None
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "in")
+        with open(src, "wb") as f:
+            f.write(raw)
+
+        attempts = [(12, 60, 6), (10, 50, 6), (8, 40, 5), (8, 25, 4), (6, 20, 3)]
+        for fps, q, dur in attempts:
+            out = os.path.join(d, f"s_{fps}_{q}.webp")
+            vf = (
+                "scale=512:512:force_original_aspect_ratio=decrease,"
+                f"pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0,fps={fps}"
+            )
+            try:
+                _run(
+                    [
+                        FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+                        "-t", str(dur), "-i", src, "-vf", vf,
+                        "-c:v", "libwebp_anim", "-lossless", "0",
+                        "-q:v", str(q), "-loop", "0", "-an", out,
+                    ]
+                )
+            except Exception:
+                log.exception("ffmpeg sticker attempt failed fps=%s q=%s", fps, q)
+                continue
+            if not os.path.exists(out):
+                continue
+            blob = open(out, "rb").read()
+            log.info("sticker attempt fps=%s q=%s bytes=%d", fps, q, len(blob))
+            if len(blob) <= STICKER_MAX_BYTES:
+                sticker = blob
+                break
+            if sticker is None or len(blob) < len(sticker):
+                sticker = blob
+
+        aout = os.path.join(d, "voice.ogg")
+        try:
+            _run(
+                [
+                    FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", src, "-vn", "-c:a", "libopus",
+                    "-b:a", "32k", "-ac", "1", "-ar", "48000", aout,
+                ]
+            )
+        except Exception:
+            log.exception("ffmpeg audio extraction failed")
+        if os.path.exists(aout) and os.path.getsize(aout) > 1200:
+            audio = open(aout, "rb").read()
+            log.info("voice note bytes=%d", len(audio))
+    return sticker, audio
+
+
 async def fetch_media(media_id: str) -> bytes:
     headers = {"Authorization": f"Bearer {WA_TOKEN}"}
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=60) as client:
         meta = await client.get(f"{API}/{media_id}", headers=headers)
         meta.raise_for_status()
         url = meta.json()["url"]
@@ -115,11 +216,11 @@ async def fetch_media(media_id: str) -> bytes:
         return blob.content
 
 
-async def upload_media(data: bytes, mime: str) -> str:
+async def upload_media(data: bytes, mime: str, filename: str) -> str:
     headers = {"Authorization": f"Bearer {WA_TOKEN}"}
-    files = {"file": ("sticker.webp", data, mime)}
+    files = {"file": (filename, data, mime)}
     payload = {"messaging_product": "whatsapp", "type": mime}
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=120) as client:
         r = await client.post(
             f"{API}/{PHONE_NUMBER_ID}/media", headers=headers, data=payload, files=files
         )
@@ -127,30 +228,46 @@ async def upload_media(data: bytes, mime: str) -> str:
         return r.json()["id"]
 
 
-async def send_sticker(to: str, media_id: str) -> None:
+async def _send(payload: dict, what: str) -> bool:
     headers = {"Authorization": f"Bearer {WA_TOKEN}", "Content-Type": "application/json"}
-    payload = {
+    async with httpx.AsyncClient(timeout=60) as client:
+        r = await client.post(f"{API}/{PHONE_NUMBER_ID}/messages", headers=headers, json=payload)
+        log.info("send %s -> %s", what, r.status_code)
+        if r.status_code >= 300:
+            log.error("send %s failed: %s", what, r.text[:500])
+            return False
+        return True
+
+
+async def send_sticker(to: str, media_id: str) -> None:
+    await _send(
+        {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": to,
+            "type": "sticker",
+            "sticker": {"id": media_id},
+        },
+        "sticker",
+    )
+
+
+async def send_audio(to: str, media_id: str, voice: bool = True) -> None:
+    base = {
         "messaging_product": "whatsapp",
         "recipient_type": "individual",
         "to": to,
-        "type": "sticker",
-        "sticker": {"id": media_id},
+        "type": "audio",
     }
-    async with httpx.AsyncClient(timeout=30) as client:
-        r = await client.post(f"{API}/{PHONE_NUMBER_ID}/messages", headers=headers, json=payload)
-        log.info("send sticker -> %s", r.status_code)
-        if r.status_code >= 300:
-            log.error("send failed: %s", r.text[:500])
+    if voice:
+        ok = await _send({**base, "audio": {"id": media_id, "voice": True}}, "audio (voice)")
+        if ok:
+            return
+    await _send({**base, "audio": {"id": media_id}}, "audio")
 
 
 async def send_text(to: str, text: str) -> None:
-    headers = {"Authorization": f"Bearer {WA_TOKEN}", "Content-Type": "application/json"}
-    payload = {
-        "messaging_product": "whatsapp",
-        "to": to,
-        "type": "text",
-        "text": {"body": text},
-    }
-    async with httpx.AsyncClient(timeout=30) as client:
-        r = await client.post(f"{API}/{PHONE_NUMBER_ID}/messages", headers=headers, json=payload)
-        log.info("send text -> %s", r.status_code)
+    await _send(
+        {"messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": text}},
+        "text",
+    )
