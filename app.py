@@ -116,12 +116,15 @@ async def handle_message(msg: dict) -> None:
         media_id = msg["video"]["id"]
         raw = await fetch_media(media_id)
         log.info("video received: %d bytes", len(raw))
-        sticker, audio = await asyncio.to_thread(process_video, raw)
+        sticker, audio, video = await asyncio.to_thread(process_video, raw)
         if not sticker:
             await send_text(sender, "I could not turn that video into a sticker.")
             return
         new_id = await upload_media(sticker, "image/webp", "sticker.webp")
         await send_sticker(sender, new_id)
+        if video:
+            video_id = await upload_media(video, "video/mp4", "clip.mp4")
+            await send_video(sender, video_id)
         if audio:
             audio_id = await upload_media(audio, "audio/ogg", "voice.ogg")
             await send_audio(sender, audio_id, voice=True)
@@ -130,7 +133,7 @@ async def handle_message(msg: dict) -> None:
     await send_text(
         sender,
         "Send me a photo or a video and I will send it back as a sticker. "
-        "Videos also come back with their sound as a voice note.",
+        "Videos also come back with their sound: the clip itself plus a voice note.",
     )
 
 
@@ -151,9 +154,10 @@ def _run(args, timeout=240):
 
 
 def process_video(raw: bytes):
-    """Return (animated_webp_bytes or None, ogg_opus_bytes or None)."""
+    """Return (animated_webp or None, ogg_opus or None, mp4 with sound or None)."""
     sticker = None
     audio = None
+    video = None
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "in")
         with open(src, "wb") as f:
@@ -202,7 +206,37 @@ def process_video(raw: bytes):
         if os.path.exists(aout) and os.path.getsize(aout) > 1200:
             audio = open(aout, "rb").read()
             log.info("voice note bytes=%d", len(audio))
-    return sticker, audio
+
+        # Playable copy of the clip with its sound, as an extra message.
+        for w, crf in ((640, 30), (480, 34), (360, 36)):
+            vout = os.path.join(d, f"v_{w}.mp4")
+            vf = (
+                f"scale={w}:{w}:force_original_aspect_ratio=decrease:"
+                "force_divisible_by=2,fps=24"
+            )
+            try:
+                _run(
+                    [
+                        FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+                        "-t", "20", "-i", src,
+                        "-map", "0:v:0", "-map", "0:a:0?",
+                        "-vf", vf,
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+                        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k", "-ac", "2",
+                        "-movflags", "+faststart", vout,
+                    ]
+                )
+            except Exception:
+                log.exception("ffmpeg video encode failed w=%s", w)
+                continue
+            if not os.path.exists(vout):
+                continue
+            blob = open(vout, "rb").read()
+            log.info("video copy w=%s crf=%s bytes=%d", w, crf, len(blob))
+            if 1000 < len(blob) <= 14_000_000:
+                video = blob
+                break
+    return sticker, audio, video
 
 
 async def fetch_media(media_id: str) -> bytes:
@@ -264,6 +298,19 @@ async def send_audio(to: str, media_id: str, voice: bool = True) -> None:
         if ok:
             return
     await _send({**base, "audio": {"id": media_id}}, "audio")
+
+
+async def send_video(to: str, media_id: str) -> None:
+    await _send(
+        {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": to,
+            "type": "video",
+            "video": {"id": media_id},
+        },
+        "video",
+    )
 
 
 async def send_text(to: str, text: str) -> None:
